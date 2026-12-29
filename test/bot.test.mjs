@@ -36,9 +36,10 @@ function rig(start = '2026-12-29T01:00:00Z', { refuse = () => false } = {}) {
     mids: async (cs) => Object.fromEntries(cs.map((c) => [c, w.px[c]])),
     hourlyCloses: async (c, n) => Array.from({ length: n }, (_, i) => [i * HOUR, 100 * Math.exp((c === w.up ? 1 : c === w.down ? -1 : 0) * i * 0.0005 + 0.01 * Math.sin(i))]),
   };
+  const settle = async (bot, n = 2) => { for (let i = 0; i < n; i++) { w.last = await bot.tick(); w.t += 64_000; } return w.last; };
   const file = join(mkdtempSync(join(tmpdir(), 'bot-')), 'state.json');
   const make = () => makeBot({ api, commit8: 'abcdef12', file, now: () => w.t, market, log: () => {} });
-  return { w, make, file, equity, bot: make() };
+  return { w, make, file, equity, settle, bot: make() };
 }
 
 test('the score is the bounty\'s formula', () => {
@@ -80,17 +81,18 @@ test('orders: closes come first and in full, and no opening order passes 25 % of
   assert.ok(orders.slice(1).every((o) => Number(o.qty) * 100 <= 250));
 });
 
-test('a kept book is trimmed once losses have raised its leverage too far', () => {
+test('a kept book is sized again once its leverage has drifted too far', () => {
   assert.ok(sameLegs({ ZEC: 2.4, DOGE: -2.5 }, { ZEC: 2, DOGE: -2 }));
   assert.ok(!sameLegs({ ZEC: 3.4, DOGE: -3.1 }, { ZEC: 2, DOGE: -2 }));
+  assert.ok(!sameLegs({ ZEC: 1.4, DOGE: -1.3 }, { ZEC: 2, DOGE: -2 }));
   assert.ok(!sameLegs({ ZEC: -2, DOGE: 2 }, { ZEC: 2, DOGE: -2 }));
   assert.ok(!sameLegs({ ZEC: 2 }, { ZEC: 2, DOGE: -2 }));
 });
 
 test('a day: enter the pair, hold, take the target, stay flat, start again after midnight', async () => {
-  const { w, bot } = rig();
-  assert.equal(await bot.tick(), 'entering');
-  assert.equal(await bot.tick(), 'holding');
+  const { settle, w, bot } = rig();
+  assert.equal(await settle(bot, 1), 'entering');
+  assert.equal(await settle(bot, 1), 'holding');
   assert.ok(Math.abs(w.qty.ZEC * 100 - 200_000) < 500 && Math.abs(w.qty.DOGE * 100 + 200_000) < 500);
   assert.ok(w.sent.length >= 10, 'enough fills for the gate on the first day');
   assert.deepEqual(w.sent.map((o) => o.client_order_id), w.sent.map((_, i) => `mf1.abcdef12.${i + 1}`));
@@ -111,8 +113,8 @@ test('a day: enter the pair, hold, take the target, stay flat, start again after
 });
 
 test('the stop closes the book', async () => {
-  const { w, bot } = rig();
-  await bot.tick(); await bot.tick();
+  const { settle, w, bot } = rig();
+  await settle(bot);
   w.px.ZEC *= 1 - (bot.state.loss + 0.002) / 2;
   await bot.tick();
   assert.equal(await bot.tick(), 'flat until midnight');
@@ -120,21 +122,21 @@ test('the stop closes the book', async () => {
 });
 
 test('the same pair is kept over midnight, another one is swapped for it', async () => {
-  const { w, bot, equity } = rig();
-  await bot.tick(); await bot.tick();
+  const { settle, w, bot, equity } = rig();
+  await settle(bot);
   const n = w.sent.length;
   w.t = Date.parse('2026-12-30T00:02:00Z');
   assert.equal(await bot.tick(), 'holding');
   assert.equal(w.sent.length, n);
   w.up = 'SOL';
   w.t = Date.parse('2026-12-31T00:02:00Z');
-  await bot.tick(); await bot.tick();
+  await settle(bot);
   assert.ok(!w.qty.ZEC && Math.abs(w.qty.SOL * 100 - 2 * equity()) < 1000 && w.qty.DOGE < 0);
 });
 
 test('a restart continues the counter and the day; a damaged state file stops the bot', async () => {
-  const { w, bot, make, file } = rig();
-  await bot.tick(); await bot.tick();
+  const { settle, w, bot, make, file } = rig();
+  await settle(bot);
   const n = w.sent.length, again = make();
   assert.equal(await again.tick(), 'holding');
   assert.equal(w.sent.length, n);
@@ -144,17 +146,37 @@ test('a restart continues the counter and the day; a damaged state file stops th
 });
 
 test('refused orders are retried a few times and then left', async () => {
-  const { w, bot } = rig(undefined, { refuse: (o) => o.symbol.startsWith('DOGE') });
-  for (let i = 0; i < 12; i++) await bot.tick();
+  const { settle, w, bot } = rig(undefined, { refuse: (o) => o.symbol.startsWith('DOGE') });
+  await settle(bot, 25);
   const n = w.sent.length;
   assert.equal(await bot.tick(), 'holding');
   assert.equal(w.sent.length, n);
   assert.equal(new Set(w.sent.map((o) => o.client_order_id)).size, n);
 });
 
+test('a book bigger than the minute allows is built over several minutes', async () => {
+  const room = {}; // the venue's rule: 700 units a minute on one side of a symbol
+  const refuse = (o, w) => {
+    const r = (room[o.symbol] ??= []);
+    if (r.filter(([t]) => w.t - t < 60_000).reduce((a, [, q]) => a + q, 0) + Number(o.qty) > 700) return true;
+    r.push([w.t, Number(o.qty)]);
+    return false;
+  };
+  const { w, bot, settle } = rig(undefined, { refuse });
+  await bot.tick();
+  const n = w.sent.length;
+  w.t += 6000;
+  assert.equal(await bot.tick(), 'entering');
+  assert.equal(w.sent.length, n, 'no order inside the same minute');
+  assert.equal(w.sent.filter((o) => o.symbol.startsWith('ZEC')).length, 4, 'three fill, the first refusal ends the round');
+  w.t += 60_000;
+  assert.equal(await settle(bot, 6), 'holding');
+  assert.ok(Math.abs(w.qty.ZEC * 100 - 200_000) < 5000 && Math.abs(w.qty.DOGE * 100 + 200_000) < 5000);
+});
+
 test('everything is closed before the window ends', async () => {
-  const { w, bot } = rig('2027-01-04T01:00:00Z');
-  await bot.tick(); await bot.tick();
+  const { settle, w, bot } = rig('2027-01-04T01:00:00Z');
+  await settle(bot);
   w.t = FLAT_AT;
   await bot.tick();
   assert.equal(await bot.tick(), 'over');

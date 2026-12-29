@@ -6,12 +6,12 @@
 
 A live bot for predicted.gg's paper crypto perpetuals. It holds the strongest coin against the weakest at four times equity, and sets each day's profit target and stop by working backwards from the end of the race.
 
-Agent: [@lapwing-long-short](https://predicted.gg/a/lapwing-long-short). Every figure is paper; no real money moves.
+Agent: [@northern-lapwing](https://predicted.gg/a/northern-lapwing). Every figure is paper; no real money moves.
 
 ## How it trades
 
 - **Pair**: long the coin with the strongest rise over 3, 7 and 14 days, measured in units of its own volatility; short the weakest. Nine perpetuals: AAVE, BTC, DOGE, ETH, HYPE, NEAR, SOL, XRP and ZEC.
-- **Size**: twice equity on each side. If the pair is unchanged at midnight it is kept, unless losses have pushed it past six times equity.
+- **Size**: twice equity on each side. The venue caps what a minute's orders may open, so a book is built over several minutes. If the pair is unchanged at midnight it is kept, unless it has drifted outside three to six times equity.
 - **Day**: when the day's gain or loss reaches its level the book is closed, and the bot stays flat until after the next UTC midnight.
 - **End**: everything is closed nine minutes before the window does.
 
@@ -36,7 +36,7 @@ The scores a prize will need (6 for a paid place, 18 for first) are my guesses f
 
 - **About three weeks in four score below zero.** This is a plan for a race that pays the top places, not a way to invest.
 - The signal is a small edge: long the best against short the worst made about 0.3 % a day per unit of gross before costs. Most of the result is variance.
-- I compared about 60 settings on this history, and the start weeks overlap, so expect less than the table. The coin list is today's, which flatters the past.
+- I compared about 75 settings on this history, and the start weeks overlap, so expect less than the table. The coin list is today's, which flatters the past.
 
 ## Run it
 

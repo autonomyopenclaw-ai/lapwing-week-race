@@ -17,7 +17,8 @@ const FIRST_DAY = Date.parse('2026-12-28T00:00:00Z');
 export const PLAN = { cost: 2 * 0.00065 * GROSS, maxLoss: 0.2 }; // what research/simulate.mjs runs too
 const SETTLE_MS = 90_000; // a new day begins this long after midnight, once the venue has closed the old day's split
 const TICK_MS = 6000;
-const PASSES = 6; // rounds of orders a new book gets before what filled is kept as it is
+const ROUND_MS = 63_000; // the venue caps what a minute's orders may open at a tenth of the volume, so a book is built in rounds
+const ROUNDS = 20; // after which what filled is kept as it is
 const say = (...a) => console.log(new Date().toISOString(), ...a);
 const pct = (x) => `${(100 * x).toFixed(2)}%`;
 
@@ -28,25 +29,31 @@ export function makeBot({ api, commit8, file, now = Date.now, market = { hourlyC
     state = JSON.parse(readFileSync(file, 'utf8'));
   } catch (e) {
     if (e.code !== 'ENOENT') throw e; // a damaged file must not restart the order counter
-    state = { seq: 0, day: 0, open: null, gain: 0, loss: 0, phase: 'done', legs: null, passes: 0 };
+    state = { seq: 0, day: 0, open: null, gain: 0, loss: 0, phase: 'done', legs: null, rounds: 0 };
   }
   const save = () => {
     writeFileSync(`${file}.tmp`, JSON.stringify(state, null, 1));
     renameSync(`${file}.tmp`, file);
   };
-  let specs;
+  let specs, nextRound = 0;
 
+  /** False when the venue refused the order. */
   async function send({ coin, side, qty }) {
     state.seq += 1;
     save(); // written before the order leaves: a crash may skip a number, never use one twice
     const order = { client_order_id: `mf1.${commit8}.${state.seq}`, symbol: symbolOf(coin), asset_class: 'crypto', side, type: 'market', qty, time_in_force: 'gtc' };
-    if (dry) return log('dry', JSON.stringify(order));
+    if (dry) {
+      log('dry', JSON.stringify(order));
+      return true;
+    }
     try {
       const { order: got } = await api.order(order);
       log('order', got.client_order_id, side, qty, coin, got.status);
+      return true;
     } catch (e) {
       if (!e.status) throw e;
       log('refused', order.client_order_id, side, qty, coin, e.message);
+      return false;
     }
   }
 
@@ -59,7 +66,8 @@ export function makeBot({ api, commit8, file, now = Date.now, market = { hourlyC
     specs ??= Object.fromEntries((await api.instruments()).map((i) => [i.symbol.split('-PERP.')[0], i]));
     const prices = await market.mids([...new Set([...Object.keys(held), ...Object.keys(legs)])]);
     const orders = ordersFor({ equity, held, legs, prices, specs });
-    for (const o of orders) await send(o);
+    const full = new Set(); // coins that took all they can this round
+    for (const o of orders) if (!full.has(o.coin) && !(await send(o))) full.add(o.coin);
     return orders.length === 0;
   }
 
@@ -70,7 +78,7 @@ export function makeBot({ api, commit8, file, now = Date.now, market = { hourlyC
     for (let d = 0; d < day; d++) sum += byDay.has(d) ? dayTerm(Number(byDay.get(d).return)) : dayTerm(0); // before the agent existed: flat
     const open = Number(byDay.get(day)?.open_equity ?? byDay.get(day - 1)?.close_equity ?? (await api.equity()));
     const { gain, loss, value } = plan(day, sum);
-    Object.assign(state, { day, open, gain, loss, phase: gain ? 'enter' : 'done', legs: null, passes: PASSES });
+    Object.assign(state, { day, open, gain, loss, phase: gain ? 'enter' : 'done', legs: null, rounds: ROUNDS });
     save();
     log(`day ${day}: sum ${sum.toFixed(3)}, open ${open.toFixed(2)}, take ${pct(gain)}, stop ${pct(-loss)}, worth $${value.toFixed(2)}`);
   }
@@ -106,8 +114,12 @@ export function makeBot({ api, commit8, file, now = Date.now, market = { hourlyC
     if (state.phase === 'enter') {
       if (!state.legs) await chooseLegs(equity);
       if (state.phase === 'enter') {
-        const settled = await trade(state.legs, equity);
-        if (settled || --state.passes <= 0) state.phase = 'hold';
+        if (now() < nextRound) return 'entering';
+        nextRound = now() + ROUND_MS;
+        if ((await trade(state.legs, equity)) || --state.rounds <= 0) {
+          state.phase = 'hold';
+          log('book built, equity', equity.toFixed(2), JSON.stringify(await heldCoins()));
+        }
         save();
         if (state.phase === 'enter') return 'entering';
       }

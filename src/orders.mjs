@@ -1,6 +1,6 @@
 // Turns the legs the strategy wants into orders the venue will take.
 export const GROSS = 4; // notional held at entry, in multiples of equity; the venue caps a perpetual at 5
-export const TRIM_ABOVE = 6; // losses raise the multiple of a kept position: past this it is sized down to GROSS at the next open
+const KEEP = [3, 6]; // a position kept over midnight is sized back to GROSS once its multiple has left this range
 const PIECE = 0.2; // an order may open at most 25 % of equity
 const BAND = 0.05; // a leg this close to its size, as a fraction of equity, is left alone
 
@@ -12,7 +12,7 @@ export function legsFrom(ranked, gross = GROSS) {
 /** Whether the coins held, {coin: signed notional / equity}, already are the legs wanted, so that a new day costs nothing. */
 export function sameLegs(held, legs) {
   const coins = Object.keys(held), gross = coins.reduce((a, c) => a + Math.abs(held[c]), 0);
-  return coins.length === Object.keys(legs).length && gross <= TRIM_ABOVE && coins.every((c) => held[c] * (legs[c] ?? 0) > 0);
+  return coins.length === Object.keys(legs).length && gross >= KEEP[0] && gross <= KEEP[1] && coins.every((c) => held[c] * (legs[c] ?? 0) > 0);
 }
 
 /** `qty` rounded down to the increment, as the decimal string an order carries. */
